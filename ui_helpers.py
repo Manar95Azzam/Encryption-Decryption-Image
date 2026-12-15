@@ -54,6 +54,8 @@ def load_image(data, large_side=2000):
         img = img[:, :, 0]
     if img.ndim == 3 and img.shape[2] not in (3, 4):
         raise UserError("Only grayscale, RGB and RGBA images are supported.")
+    if min(img.shape[:2]) < 2:
+        raise UserError("The image is too small. It must be at least 2 x 2 pixels.")
     if max(img.shape[:2]) > large_side:
         notes.append(f"This image is larger than {large_side} pixels on one side. "
                      "Processing may be slow.")

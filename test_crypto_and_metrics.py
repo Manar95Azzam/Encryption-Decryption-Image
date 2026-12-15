@@ -1,13 +1,18 @@
-"""Tests for crypto_core.py and metrics.py. Run with: py -m pytest -v"""
+"""Tests for crypto_core.py, metrics.py, and ui_helpers.py. Run with: py -m pytest -v"""
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
 
 import crypto_core as cc
 import metrics
+import ui_helpers as ui
 
 KEY = "mykey123"
 WRONG_KEY = "mykey124"  # one character different
+DATASET = Path(__file__).resolve().parent / "dataset"
+DATASET_FILES = sorted(DATASET.glob("*.png")) if DATASET.exists() else []
 SHAPES = {
     "gray": (64, 64),
     "rgb": (64, 64, 3),
@@ -191,3 +196,164 @@ def test_figures_and_tables_are_written(tmp_path, shape):
     metrics.results_table([{"a": 1, "b": 2}], tmp_path / "t.csv", tmp_path / "t.md")
     for name in ("hist.png", "cmp.png", "t.csv", "t.md"):
         assert (tmp_path / name).stat().st_size > 0
+
+
+# ---------------------------------------------------------------- extra edge cases
+@pytest.mark.parametrize("mode", cc.MODES)
+@pytest.mark.parametrize("shape", [(1, 1), (1, 7), (7, 1, 3), (2, 2, 4)])
+def test_tiny_images_round_trip(shape, mode):
+    img = random_image(shape)
+    enc = cc.encrypt(img, KEY, 2, mode)
+    assert np.array_equal(cc.decrypt(enc, KEY, 2, mode), img)
+
+
+@pytest.mark.parametrize("value", [0, 255])
+def test_constant_image_round_trip(value):
+    img = np.full((20, 30, 3), value, dtype=np.uint8)
+    assert metrics.mse(img, cc.decrypt(cc.encrypt(img, KEY), KEY)) == 0
+
+
+def test_encryption_is_deterministic():
+    img = random_image((32, 32, 3))
+    assert np.array_equal(cc.encrypt(img, KEY), cc.encrypt(img, KEY))
+
+
+@pytest.mark.parametrize("shape", SHAPES.values(), ids=SHAPES.keys())
+def test_wrong_key_fails_for_every_shape(shape):
+    img = random_image(shape)
+    enc = cc.encrypt(img, KEY)
+    assert metrics.mse(img, cc.decrypt(enc, WRONG_KEY)) > 0
+
+
+@pytest.mark.parametrize("mode", cc.MODES)
+def test_wrong_rounds_or_mode_fails(mode):
+    img = random_image((64, 64, 3))
+    enc = cc.encrypt(img, KEY, 2, mode)
+    other_mode = "chained" if mode == "xor" else "xor"
+    assert metrics.mse(img, cc.decrypt(enc, KEY, 1, mode)) > 0
+    assert metrics.mse(img, cc.decrypt(enc, KEY, 2, other_mode)) > 0
+
+
+# ---------------------------------------------------------------- dataset
+@pytest.mark.skipif(not DATASET_FILES, reason="dataset/ is empty, run make_dataset.py")
+def test_dataset_is_diverse():
+    images = [cv2.imread(str(p), cv2.IMREAD_UNCHANGED) for p in DATASET_FILES]
+    assert all(i is not None and i.dtype == np.uint8 for i in images)
+    assert 6 <= len(images) <= 8
+    assert any(i.ndim == 2 for i in images)                         # grayscale
+    assert any(i.ndim == 3 and i.shape[2] == 3 for i in images)     # RGB
+    assert any(i.ndim == 3 and i.shape[2] == 4 for i in images)     # RGBA
+    assert any(i.shape[0] != i.shape[1] for i in images)            # non-square
+
+
+@pytest.mark.skipif(not DATASET_FILES, reason="dataset/ is empty, run make_dataset.py")
+@pytest.mark.parametrize("path", DATASET_FILES, ids=lambda p: p.name)
+def test_dataset_images_round_trip(path):
+    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    for mode in cc.MODES:
+        enc = cc.encrypt(img, KEY, 2, mode)
+        assert enc.shape == img.shape and enc.dtype == np.uint8
+        assert metrics.mse(img, cc.decrypt(enc, KEY, 2, mode)) == 0
+        assert metrics.mse(img, cc.decrypt(enc, WRONG_KEY, 2, mode)) > 0
+
+
+# ---------------------------------------------------------------- ui_helpers (preprocessing)
+def file_bytes(img, ext=".png"):
+    ok, buffer = cv2.imencode(ext, img)
+    assert ok
+    return buffer.tobytes()
+
+
+@pytest.mark.parametrize("shape", [(30, 40), (30, 40, 3), (30, 40, 4)])
+def test_load_image_keeps_shape_dtype_and_values(shape):
+    img = random_image(shape)
+    loaded, notes = ui.load_image(file_bytes(img))
+    assert loaded.dtype == np.uint8 and loaded.shape == shape
+    assert np.array_equal(loaded, img) and notes == []
+
+
+@pytest.mark.parametrize("data", [b"", b"this is not an image"], ids=["empty", "corrupt"])
+def test_load_image_rejects_bad_files(data):
+    with pytest.raises(ui.UserError):
+        ui.load_image(data)
+
+
+def test_load_image_rejects_too_small():
+    with pytest.raises(ui.UserError):
+        ui.load_image(file_bytes(random_image((1, 50))))
+
+
+def test_load_image_converts_16_bit_with_warning():
+    img16 = np.random.default_rng(2).integers(0, 65536, (20, 20), dtype=np.uint16)
+    loaded, notes = ui.load_image(file_bytes(img16))
+    assert loaded.dtype == np.uint8 and len(notes) == 1
+    assert np.array_equal(loaded, (img16 >> 8).astype(np.uint8))
+
+
+def test_load_image_large_image_warning():
+    _, notes = ui.load_image(file_bytes(random_image((10, 30))), large_side=20)
+    assert len(notes) == 1
+
+
+def test_load_image_reads_jpg():
+    loaded, _ = ui.load_image(file_bytes(random_image((32, 32, 3)), ".jpg"))
+    assert loaded.shape == (32, 32, 3) and loaded.dtype == np.uint8
+
+
+def test_describe_texts():
+    assert ui.describe(random_image((20, 30))) == "30 x 20, grayscale"
+    assert ui.describe(random_image((20, 30, 3))) == "30 x 20, RGB"
+    assert ui.describe(random_image((20, 30, 4))) == "30 x 20, RGBA"
+
+
+def test_to_display_swaps_only_blue_and_red():
+    img = random_image((8, 8, 4))
+    shown = ui.to_display(img)
+    assert np.array_equal(shown[:, :, 0], img[:, :, 2])
+    assert np.array_equal(shown[:, :, 2], img[:, :, 0])
+    assert np.array_equal(shown[:, :, 3], img[:, :, 3])
+    assert ui.to_display(img, show_alpha=False).shape == (8, 8, 3)
+
+
+@pytest.mark.parametrize("key", [KEY, "x", "abcx"])
+def test_wrong_key_differs_by_exactly_one_character(key):
+    other = ui.wrong_key(key)
+    assert len(other) == len(key)
+    assert sum(a != b for a, b in zip(key, other)) == 1
+
+
+@pytest.mark.parametrize("shape", [(20, 30), (20, 30, 3), (20, 30, 4)])
+def test_png_download_is_lossless(shape):
+    enc = cc.encrypt(random_image(shape), KEY)
+    loaded, _ = ui.load_image(ui.png_bytes(enc))
+    assert np.array_equal(loaded, enc)
+
+
+def test_fmt_handles_nan_and_none():
+    assert ui.fmt(float("nan")) == "n/a" and ui.fmt(None) == "n/a"
+    assert ui.fmt(0.12345, 2) == "0.12"
+
+
+@pytest.mark.parametrize("shape", [(40, 50), (40, 50, 3), (40, 50, 4)])
+def test_ui_pipeline_end_to_end(shape):
+    img = random_image(shape)
+    result = ui.run_encrypt(img, KEY, 1, "xor")
+    assert result.mse == 0 and np.array_equal(result.decrypted, img)
+    assert result.entropy_encrypted > 7.5 and result.npcr > 99
+    assert len(result.histogram_png) > 0
+    dec, _ = ui.run_decrypt(result.encrypted, KEY, 1, "xor")
+    assert np.array_equal(dec, img)
+    wrong, _ = ui.run_decrypt(result.encrypted, ui.wrong_key(KEY), 1, "xor")
+    assert metrics.mse(img, wrong) > 0
+
+
+def test_ui_pipeline_on_constant_image_does_not_crash():
+    result = ui.run_encrypt(np.zeros((30, 30, 3), dtype=np.uint8), KEY, 1, "xor")
+    assert np.isnan(result.corr_original["h"])   # undefined correlation -> shown as n/a
+
+
+def test_results_csv_never_contains_the_key():
+    result = ui.run_encrypt(random_image((40, 50, 3)), KEY, 1, "xor")
+    text = ui.results_csv(result, 1, "xor")
+    assert text.startswith("metric,value") and "mse_correct_key" in text
+    assert KEY not in text
